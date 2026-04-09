@@ -115,26 +115,27 @@ module Charge::Disputable
     dispute.mark_formalized!
 
     disputed_purchases.each do |purchase|
-      flow_of_funds = build_flow_of_funds(event.flow_of_funds, purchase)
-      purchase.decrement_balance_for_refund_or_chargeback!(flow_of_funds, dispute:)
+      purchase.with_lock do
+        purchase.update!(
+          chargeback_date: event.created_at,
+          chargeback_reason: event.extras.try(:[], :reason)
+        )
 
-      if purchase.link.is_recurring_billing
-        subscription = Subscription.find_by(id: purchase.subscription_id)
-        subscription.cancel_effective_immediately!(by_buyer: true)
-        subscription.original_purchase.update!(should_exclude_product_review: true) if subscription.should_exclude_product_review_on_charge_reversal?
+        flow_of_funds = build_flow_of_funds(event.flow_of_funds, purchase)
+        purchase.decrement_balance_for_refund_or_chargeback!(flow_of_funds, dispute:)
+
+        if purchase.link.is_recurring_billing
+          subscription = Subscription.find_by(id: purchase.subscription_id)
+          subscription.cancel_effective_immediately!(by_buyer: true)
+          subscription.original_purchase.update!(should_exclude_product_review: true) if subscription.should_exclude_product_review_on_charge_reversal?
+        end
+
+        purchase.enqueue_update_sales_related_products_infos_job(false)
+        purchase.mark_giftee_purchase_as_chargeback if purchase.is_gift_sender_purchase
+        purchase.mark_product_purchases_as_chargedback!
+        purchase.pause_payouts_for_seller_based_on_chargeback_rate!
+        purchase.block_buyer_based_on_chargeback_count!
       end
-
-      purchase.enqueue_update_sales_related_products_infos_job(false)
-      purchase.mark_giftee_purchase_as_chargeback if purchase.is_gift_sender_purchase
-
-      purchase.chargeback_date = event.created_at
-      purchase.chargeback_reason = event.extras.try(:[], :reason)
-      purchase.save!
-
-      purchase.mark_product_purchases_as_chargedback!
-
-      purchase.pause_payouts_for_seller_based_on_chargeback_rate!
-      purchase.block_buyer_based_on_chargeback_count!
     end
 
     dispute_evidence = create_dispute_evidence_if_needed!

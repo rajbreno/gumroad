@@ -832,6 +832,58 @@ describe "PurchaseRefunds", :vcr do
           expect(FightDisputeJob).to have_enqueued_sidekiq_job(purchase.dispute.id)
         end
       end
+
+      describe "refund blocked when purchase has an active chargeback" do
+        before do
+          Purchase.handle_charge_event(charge_event_dispute)
+          expect(FightDisputeJob).to have_enqueued_sidekiq_job(purchase.dispute.id)
+          purchase.reload
+        end
+
+        it "returns false and does not call the charge processor" do
+          expect(ChargeProcessor).to_not receive(:refund!)
+
+          result = purchase.refund_and_save!(create(:admin_user).id)
+
+          expect(result).to eq(false)
+          expect(purchase.errors.full_messages).to include("This purchase has an active dispute. The funds have already been returned to the buyer. No additional refund is needed.")
+        end
+
+        it "returns the active dispute error for partial refund attempts" do
+          expect(ChargeProcessor).to_not receive(:refund!)
+
+          result = purchase.refund!(refunding_user_id: create(:admin_user).id, amount: "1.00")
+
+          expect(result).to eq(false)
+          expect(purchase.errors.full_messages).to include("This purchase has an active dispute. The funds have already been returned to the buyer. No additional refund is needed.")
+        end
+
+        it "allows refund when chargeback is reversed" do
+          purchase.update!(chargeback_reversed: true)
+
+          expect(ChargeProcessor).to receive(:refund!).and_call_original
+
+          purchase.refund_and_save!(create(:admin_user).id)
+          purchase.reload
+          expect(purchase.stripe_refunded).to be(true)
+        end
+      end
+
+      describe "amount_refundable_cents with active chargeback" do
+        before do
+          Purchase.handle_charge_event(charge_event_dispute)
+          purchase.reload
+        end
+
+        it "returns 0 when purchase has an active chargeback" do
+          expect(purchase.amount_refundable_cents).to eq(0)
+        end
+
+        it "returns normal refundable amount when chargeback is reversed" do
+          purchase.update!(chargeback_reversed: true)
+          expect(purchase.amount_refundable_cents).to eq(purchase.price_cents)
+        end
+      end
     end
 
     it "calls 'send_refunded_notification_webhook' to send sale refunded notification to the seller" do
