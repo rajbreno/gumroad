@@ -4,6 +4,11 @@ class Purchase
   module Refundable
     # * amount - the amount to refund (out of `Purchase#price_cents`, VAT-exclusive). VAT will be refunded proportinally to this amount.
     def refund!(refunding_user_id:, amount: nil)
+      if chargedback_not_reversed?
+        errors.add :base, "This purchase has an active dispute. The funds have already been returned to the buyer. No additional refund is needed."
+        return false
+      end
+
       if amount.blank?
         refund_and_save!(refunding_user_id)
       else
@@ -27,88 +32,88 @@ class Purchase
     #
     # * amount - the amount to refund (out of `Purchase#price_cents`, VAT-exclusive). VAT will be refunded proportinally to this amount.
     def refund_and_save!(refunding_user_id, amount_cents: nil, is_for_fraud: false)
-      return if stripe_transaction_id.blank? || stripe_refunded || amount_refundable_cents <= 0
-
-      if (merchant_account.is_a_stripe_connect_account? && !merchant_account.active?) ||
-          (paypal_charge_processor? &&
-              !seller_native_paypal_payment_enabled?)
-        errors.add :base, "We cannot refund this sale because you have disconnected the associated payment account on " \
-                        "#{charge_processor_id.titleize}. Please connect it and try again."
-        return false
-      end
-
-      if refunding_user_id.blank? || !User.find(refunding_user_id)&.is_team_member?
-        if seller.refunds_disabled?
-          errors.add :base, "Refunds are temporarily disabled in your account."
+      with_lock do
+        if chargedback_not_reversed?
+          errors.add :base, "This purchase has an active dispute. The funds have already been returned to the buyer. No additional refund is needed."
           return false
         end
 
-        amount_cents_to_refund = amount_cents.presence || amount_refundable_cents
-        if amount_cents_to_refund > seller.unpaid_balance_cents && charged_using_gumroad_merchant_account?
-          errors.add :base, "Your balance is insufficient to process this refund."
+        return if stripe_transaction_id.blank? || stripe_refunded || amount_refundable_cents <= 0
+
+        if (merchant_account.is_a_stripe_connect_account? && !merchant_account.active?) ||
+            (paypal_charge_processor? &&
+                !seller_native_paypal_payment_enabled?)
+          errors.add :base, "We cannot refund this sale because you have disconnected the associated payment account on " \
+                          "#{charge_processor_id.titleize}. Please connect it and try again."
           return false
         end
-      end
 
-      begin
-        logger.info("Refunding purchase: #{id} and amount_cents: #{amount_cents} , amount_refundable_cents: #{amount_refundable_cents}")
+        if refunding_user_id.blank? || !User.find(refunding_user_id)&.is_team_member?
+          if seller.refunds_disabled?
+            errors.add :base, "Refunds are temporarily disabled in your account."
+            return false
+          end
 
-        # In case of combined charge with multiple purchases, if amount_cents is absent i.e. it is a full refund,
-        # set amount cents equal to refundable_amount_cents
-        # which would be price_cents if no partial refund has been issued yet
-        # This would make a partial refund equal to amount cents on the Stripe/PayPal charge,
-        # as without amount_cents set, Stripe/PayPal would refund the entire charge which contains multiple purchases
-        if is_part_of_combined_charge? && charge&.purchases&.many? && amount_cents.blank?
-          amount_cents = amount_refundable_cents
+          amount_cents_to_refund = amount_cents.presence || amount_refundable_cents
+          if amount_cents_to_refund > seller.unpaid_balance_cents && charged_using_gumroad_merchant_account?
+            errors.add :base, "Your balance is insufficient to process this refund."
+            return false
+          end
         end
 
-        # If this is a partial refund and we have previously charged VAT, calculate a proportional amount of VAT to refund in addition to `amount_cents`
-        gross_amount_cents = if amount_cents.present? && gumroad_responsible_for_tax?
-          proportional_tax_cents = (amount_cents * gumroad_tax_cents / price_cents.to_f).floor
-          # Some VAT could have been refunded separately from the purchase price and we may not have enough refundable VAT left
-          tax_cents = [proportional_tax_cents, gumroad_tax_refundable_cents].min
-          amount_cents + tax_cents
-        else
-          amount_cents
-        end
+        begin
+          logger.info("Refunding purchase: #{id} and amount_cents: #{amount_cents} , amount_refundable_cents: #{amount_refundable_cents}")
 
-        paypal_order_purchase_unit_refund = true if paypal_order_id
-        charge_refund = ChargeProcessor.refund!(charge_processor_id,
-                                                stripe_transaction_id,
-                                                amount_cents: gross_amount_cents,
-                                                merchant_account:,
-                                                reverse_transfer: !chargedback? || !chargeback_reversed,
-                                                paypal_order_purchase_unit_refund:,
-                                                is_for_fraud:)
-        logger.info("Refunding purchase: #{id} completed with ID: #{charge_refund.id}, Flow of Funds: #{charge_refund.flow_of_funds.to_h}")
-        purchase_event = Event.where(purchase_id: id, event_name: "purchase").last
-        unless purchase_event.nil?
-          Event.create(
-            event_name: "refund",
-            purchase_id: purchase_event.purchase_id,
-            browser_fingerprint: purchase_event.browser_fingerprint,
-            ip_address: purchase_event.ip_address
-          )
-        end
+          if is_part_of_combined_charge? && charge&.purchases&.many? && amount_cents.blank?
+            amount_cents = amount_refundable_cents
+          end
 
-        if charge_refund.flow_of_funds.nil? && StripeChargeProcessor.charge_processor_id != charge_processor_id
-          charge_refund.flow_of_funds = FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -(gross_amount_cents.presence || gross_amount_refundable_cents))
+          gross_amount_cents = if amount_cents.present? && gumroad_responsible_for_tax?
+            proportional_tax_cents = (amount_cents * gumroad_tax_cents / price_cents.to_f).floor
+            tax_cents = [proportional_tax_cents, gumroad_tax_refundable_cents].min
+            amount_cents + tax_cents
+          else
+            amount_cents
+          end
+
+          paypal_order_purchase_unit_refund = true if paypal_order_id
+          charge_refund = ChargeProcessor.refund!(charge_processor_id,
+                                                  stripe_transaction_id,
+                                                  amount_cents: gross_amount_cents,
+                                                  merchant_account:,
+                                                  reverse_transfer: !chargedback? || !chargeback_reversed,
+                                                  paypal_order_purchase_unit_refund:,
+                                                  is_for_fraud:)
+          logger.info("Refunding purchase: #{id} completed with ID: #{charge_refund.id}, Flow of Funds: #{charge_refund.flow_of_funds.to_h}")
+          purchase_event = Event.where(purchase_id: id, event_name: "purchase").last
+          unless purchase_event.nil?
+            Event.create(
+              event_name: "refund",
+              purchase_id: purchase_event.purchase_id,
+              browser_fingerprint: purchase_event.browser_fingerprint,
+              ip_address: purchase_event.ip_address
+            )
+          end
+
+          if charge_refund.flow_of_funds.nil? && StripeChargeProcessor.charge_processor_id != charge_processor_id
+            charge_refund.flow_of_funds = FlowOfFunds.build_simple_flow_of_funds(Currency::USD, -(gross_amount_cents.presence || gross_amount_refundable_cents))
+          end
+          refund_purchase!(charge_refund.flow_of_funds, refunding_user_id, charge_refund.refund, is_for_fraud)
+        rescue ChargeProcessorAlreadyRefundedError => e
+          logger.error "Charge was already refunded in purchase: #{external_id}. Response: #{e.message}"
+          false
+        rescue ChargeProcessorInsufficientFundsError => e
+          logger.error "Creator's PayPal account does not have sufficient funds to refund purchase: #{external_id}. Response: #{e.message}"
+          errors.add :base, "Your PayPal account does not have sufficient funds to make this refund."
+          false
+        rescue ChargeProcessorInvalidRequestError => e
+          logger.error "Charge refund encountered an invalid request error in purchase: #{external_id}. Response: #{e.message}. #{e.backtrace_locations}"
+          false
+        rescue ChargeProcessorUnavailableError => e
+          logger.error "Charge processor unavailable in purchase: #{external_id}. Response: #{e.message}"
+          errors.add :base, "There is a temporary problem. Try to refund later."
+          false
         end
-        refund_purchase!(charge_refund.flow_of_funds, refunding_user_id, charge_refund.refund, is_for_fraud)
-      rescue ChargeProcessorAlreadyRefundedError => e
-        logger.error "Charge was already refunded in purchase: #{external_id}. Response: #{e.message}"
-        false
-      rescue ChargeProcessorInsufficientFundsError => e
-        logger.error "Creator's PayPal account does not have sufficient funds to refund purchase: #{external_id}. Response: #{e.message}"
-        errors.add :base, "Your PayPal account does not have sufficient funds to make this refund."
-        false
-      rescue ChargeProcessorInvalidRequestError => e
-        logger.error "Charge refund encountered an invalid request error in purchase: #{external_id}. Response: #{e.message}. #{e.backtrace_locations}"
-        false
-      rescue ChargeProcessorUnavailableError => e
-        logger.error "Charge processor unavailable in purchase: #{external_id}. Response: #{e.message}"
-        errors.add :base, "There is a temporary problem. Try to refund later."
-        false
       end
     end
 

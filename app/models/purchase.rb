@@ -1515,6 +1515,7 @@ class Purchase < ApplicationRecord
 
   def amount_refundable_cents
     return 0 unless charge_processor_id.in?(ChargeProcessor.charge_processor_ids) # We can't refund purchases where we've removed support for the payment method
+    return 0 if chargedback_not_reversed?
     price_cents - amount_refunded_cents
   end
 
@@ -1814,7 +1815,7 @@ class Purchase < ApplicationRecord
     else
       # refund.amount_cents = all inclusive, seller, affiliate, fee_cent, etc. Separate them out
       if dispute
-        decrement_amount_cents = amount_refundable_cents
+        decrement_amount_cents = price_cents - amount_refunded_cents
         refunded_fee_cents = ((fee_cents.to_f / price_cents.to_f) * decrement_amount_cents).floor
       else
         decrement_amount_cents = refund.amount_cents
